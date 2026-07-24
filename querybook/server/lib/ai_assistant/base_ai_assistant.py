@@ -1,6 +1,6 @@
 import functools
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Callable, Optional
 
 from langchain_core.language_models.base import BaseLanguageModel
 from langchain_core.output_parsers import JsonOutputParser, StrOutputParser
@@ -34,6 +34,7 @@ from .prompts.table_summary_prompt import TABLE_SUMMARY_PROMPT
 from .prompts.text_to_sql_prompt import TEXT_TO_SQL_PROMPT
 from .prompts.sql_complete_prompt import SQL_AUTOCOMPLETE_PROMPT
 from .prompts.data_doc_title_prompt import DATA_DOC_TITLE_PROMPT
+from .sql_verifier import SQLVerifier
 from .tools.table_schema import (
     get_slimmed_table_schemas,
     get_table_schema_by_name,
@@ -197,14 +198,48 @@ class BaseAIAssistant(ABC):
 
         return error[:1000]
 
+    def _verify_sql_query(self, dialect, question, table_schemas, query):
+        """Score a generated SQL query with the LLM-as-a-Verifier mechanism.
+
+        Training-free: asks the assistant LLM to emit a scoring token and reads
+        back the logit distribution over candidate score tokens to produce a
+        continuous quality score in (0, 1] plus feedback. Returns a dict, or
+        None if scoring could not be performed. See ``lib.ai_assistant.
+        sql_verifier`` for the scoring details.
+        """
+        try:
+            verifier = SQLVerifier(
+                llm=self._get_llm(
+                    ai_command=AICommandType.TEXT_TO_SQL.value,
+                    prompt_length=self._get_token_count(
+                        AICommandType.TEXT_TO_SQL.value, query
+                    ),
+                )
+            )
+            return verifier.verify(
+                dialect=dialect,
+                question=question,
+                table_schemas=table_schemas,
+                query=query,
+            ).to_dict()
+        except Exception as e:
+            LOG.error(e, exc_info=True)
+            return None
+
     def _run_prompt_and_send(
         self,
         socket: AIWebSocket,
         command: AICommandType,
         llm: BaseLanguageModel,
         prompt_text: str,
+        on_response: Optional[Callable[[dict], dict]] = None,
     ):
-        """Run the prompt and send the response to the websocket. If the command is streaming, send the response in streaming mode."""
+        """Run the prompt and send the response to the websocket. If the command is streaming, send the response in streaming mode.
+
+        If ``on_response`` is supplied, it is applied to the parsed response
+        before it is sent (non-streaming path only). Used to attach a
+        post-generation verification result to the TEXT_TO_SQL response.
+        """
 
         chain = llm | JsonOutputParser()
 
@@ -214,6 +249,8 @@ class BaseAIAssistant(ABC):
             socket.close()
         else:
             response = chain.invoke(prompt_text)
+            if on_response is not None:
+                response = on_response(response)
             socket.send_data(response)
             socket.close()
 
@@ -294,11 +331,31 @@ class BaseAIAssistant(ABC):
             ),
         )
 
+        # Training-free LLM-as-a-Verifier scoring of the generated query.
+        # Opt-in via the `verify_sql` TEXT_TO_SQL model arg so generation is
+        # unchanged unless explicitly enabled (avoids extra latency/cost).
+        verify_enabled = self._get_llm_config(AICommandType.TEXT_TO_SQL.value).get(
+            "verify_sql", False
+        )
+
+        def _attach_verification(response):
+            if isinstance(response, dict) and response.get("query"):
+                verification = self._verify_sql_query(
+                    dialect=query_engine.language,
+                    question=question,
+                    table_schemas=table_schemas,
+                    query=response["query"],
+                )
+                if verification is not None:
+                    response["verification"] = verification
+            return response
+
         self._run_prompt_and_send(
             socket=socket,
             command=AICommandType.TEXT_TO_SQL,
             llm=llm,
             prompt_text=prompt,
+            on_response=_attach_verification if verify_enabled else None,
         )
 
     @catch_error
