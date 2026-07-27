@@ -25,6 +25,9 @@ from models.metastore import DataTableColumn
 from models.query_execution import QueryExecution
 
 from .ai_socket import AIWebSocket, with_ai_socket
+from .demonstration_retrieval import (
+    augment_text_to_sql_prompt_with_demonstrations,
+)
 from .prompts.sql_edit_prompt import SQL_EDIT_PROMPT
 from .prompts.sql_fix_prompt import SQL_FIX_PROMPT
 from .prompts.sql_summary_prompt import SQL_SUMMARY_PROMPT
@@ -286,6 +289,13 @@ class BaseAIAssistant(ABC):
             question=question,
             table_schemas=table_schemas,
             original_query=original_query,
+        )
+        # ODIS-style few-shot demonstrations: prepend similar past
+        # question/SQL pairs from the sample-query store to ground the LLM
+        # in how these tables are queried. No-op when none are available, so
+        # the zero-shot path is preserved.
+        prompt = augment_text_to_sql_prompt_with_demonstrations(
+            prompt=prompt, question=question, table_names=tables
         )
         llm = self._get_llm(
             ai_command=AICommandType.TEXT_TO_SQL.value,
